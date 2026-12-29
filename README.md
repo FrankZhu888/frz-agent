@@ -91,8 +91,8 @@ auditable and recoverable, not just polite:
 
 | Layer | Mechanism |
 |---|---|
-| Command classification | shell chains are split (`;`, `&&`, `\|`) and every segment graded: read-only whitelist / reversible / destructive / unknown. Worst segment wins |
-| Confirmation | read-only commands auto-run; everything else asks `y/n/a` (always-for-session). Destructive ops (`rm`, `dd`, `systemctl restart`, `kubectl delete`, redirection overwrites…) warn in red |
+| Command classification | shell chains are split (`;`, `&&`, `\|`) and every segment graded: read-only whitelist / reversible / destructive / unknown. Standalone comment lines are ignored; worst command segment wins |
+| Confirmation | read-only commands auto-run; everything else asks `y/n/a` (always-for-session for static commands). Dynamic substitutions and unknown commands ask every time. Destructive ops (`rm`, `dd`, `systemctl restart`, `kubectl delete`, redirection overwrites…) warn in red |
 | Backup | before an approved destructive command or file overwrite, identifiable target files are copied to `~/.frza/backups/` |
 | Journal | every operation (including declined ones) is appended to `~/.frza/journal/<session>.jsonl` (mode 0600, secrets redacted) — a full audit trail of what the agent did |
 | Undo | `/undo` rolls back the most recent file change — restores a backup or deletes an agent-created file; works after `/resume` |
@@ -154,7 +154,7 @@ description: 定位 K8s 核心组件故障（kubelet/etcd/CNI/CoreDNS…），
 
 | Tool | Purpose | Notes |
 |---|---|---|
-| `bash` | shell commands | read-only auto-run, changes confirmed; 120s default timeout (model can request up to 600s); output truncated head-200 + tail-50 lines |
+| `bash` | shell commands | read-only auto-run, changes confirmed; multiline commands render one per line with optional model rationale shown separately; 120s default timeout (model can request up to 600s); output truncated head-200 + tail-50 lines |
 | `read_file` | read text files | offset/limit paging, binary detection |
 | `search` | regex search over files/dirs | 100-match cap, skips VCS/dep dirs and binaries |
 | `write_file` | create/overwrite files | confirms + auto-backup on overwrite; creations are `/undo`-able |

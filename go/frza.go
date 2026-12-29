@@ -1601,6 +1601,25 @@ func segmentHasSecretRisk(seg string) bool {
 	return false
 }
 
+// shellHasDynamicExecution reports shell syntax whose effects cannot be
+// statically graded. Keep this check identical to classifyCommand: a dangerous
+// command may have backupable targets, but successful backups must not make its
+// dynamic substitutions eligible for remembered approval.
+func shellHasDynamicExecution(cmd string) bool {
+	return strings.Contains(cmd, "$(") || strings.Contains(cmd, "`") ||
+		strings.Contains(cmd, "<(") || strings.Contains(cmd, ">(")
+}
+
+// isStandaloneShellComment reports a single physical comment line. splitChain
+// preserves escaped newlines inside a segment; rejecting any embedded newline
+// ensures a comment cannot hide a following command from classification.
+func isStandaloneShellComment(seg string) bool {
+	if strings.ContainsAny(seg, "\r\n") {
+		return false
+	}
+	return strings.HasPrefix(strings.TrimLeft(seg, " \t"), "#")
+}
+
 // classifyCommand implements the design doc §3.6: split the chain, grade every
 // segment, take the worst. Dangerous raw patterns escalate FIRST — a
 // destructive payload wrapped in $(...) must grade dangerous, not slip down
@@ -1614,8 +1633,7 @@ func classifyCommand(cmd string) commandRisk {
 			return riskDangerous
 		}
 	}
-	if strings.Contains(cmd, "$(") || strings.Contains(cmd, "`") ||
-		strings.Contains(cmd, "<(") || strings.Contains(cmd, ">(") {
+	if shellHasDynamicExecution(cmd) {
 		return riskUnknown
 	}
 	segs := splitChain(cmd)
@@ -1623,6 +1641,9 @@ func classifyCommand(cmd string) commandRisk {
 		return riskUnknown
 	}
 	for _, seg := range segs {
+		if isStandaloneShellComment(seg) {
+			continue
+		}
 		if !isReadonlySegment(seg) {
 			// non-whitelisted but non-dangerous segment: presumably a
 			// reversible change
@@ -2898,13 +2919,16 @@ func bashToolDef(name string) Tool {
 		Name: name,
 		Description: "Run a bash shell command on this machine and return its output. " +
 			"Use for diagnostics: reading logs, checking system state, running read-only inspection commands. " +
+			"Put human-readable rationale in description, not in shell comments. " +
+			"For multiple independent commands, use real newlines with one command per line; keep pipelines and operators intact. " +
 			"Output is truncated (first 200 + last 50 lines, 8KB cap) — for large files prefer grep/sed to narrow first. " +
 			"Default timeout 120s; pass timeout_sec for heavy commands (crash on vmcore, big-log preprocess, large du/find — up to 600s). " +
 			"For very long jobs (>10min), run them in background (nohup ... > /tmp/out 2>&1 &) and poll with tail on later turns.",
 		Schema: map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
-				"command":     map[string]interface{}{"type": "string", "description": "the bash command line to execute"},
+				"command":     map[string]interface{}{"type": "string", "description": "bash command(s) to execute; one independent command per line, without explanatory shell comments"},
+				"description": map[string]interface{}{"type": "string", "description": "optional concise model-provided rationale shown separately from the command; never executed"},
 				"timeout_sec": map[string]interface{}{"type": "integer", "description": "optional per-command timeout in seconds (default 120, max 600)"},
 			},
 			"required": []string{"command"},
@@ -4103,12 +4127,24 @@ func approvalKey(toolName, fullCmd string) string {
 	return toolName
 }
 
+// canRememberApproval is the common guard for both session-approval caches.
+// Unknown commands and dynamic shell syntax require confirmation every time.
+// In particular, do not let a dangerous dynamic command become eligible after
+// its file targets are backed up and autoRisk is lowered to reversible.
+func canRememberApproval(toolName string, risk commandRisk, fullCmd string) bool {
+	if risk == riskUnknown {
+		return false
+	}
+	return !((toolName == "bash" || toolName == "exec") && shellHasDynamicExecution(fullCmd))
+}
+
 func alwaysCovers(toolName string, risk commandRisk, fullCmd ...string) bool {
 	cmd := ""
 	if len(fullCmd) > 0 {
 		cmd = fullCmd[0]
 	}
-	return alwaysApproved[approvalKey(toolName, cmd)] && risk != riskDangerous && risk != riskUnknown
+	return canRememberApproval(toolName, risk, cmd) &&
+		alwaysApproved[approvalKey(toolName, cmd)] && risk != riskDangerous
 }
 
 // alwaysApprovedCmd remembers "a" answers for exact irreversible commands
@@ -4189,6 +4225,62 @@ func bashCommandOf(tc ToolCall) string {
 		return args.Command
 	}
 	return tc.Arguments
+}
+
+// bashDescriptionOf extracts optional model-provided display metadata. It is
+// deliberately separate from bashCommandOf: descriptions never affect command
+// execution, classification, backups, or approval keys.
+func bashDescriptionOf(tc ToolCall) string {
+	var args struct {
+		Description string `json:"description"`
+	}
+	if json.Unmarshal([]byte(tc.Arguments), &args) == nil {
+		return args.Description
+	}
+	return ""
+}
+
+// formatModelLines preserves structural newlines while sanitizing every
+// model-controlled physical line. The trusted prefix prevents embedded text
+// from forging [auto], backup, or confirmation lines in the terminal.
+func formatModelLines(s string) string {
+	lines := strings.Split(s, "\n")
+	for i := range lines {
+		lines[i] = "  │ " + sanitizeForDisplay(lines[i])
+	}
+	return strings.Join(lines, "\n")
+}
+
+// formatBashCallForDisplay keeps the common one-line command compact. Multi-
+// line commands and optional descriptions use a readable block, with no byte
+// truncation of the command being approved. Descriptions are bounded because
+// they are explanatory metadata, not something whose full content is required
+// for informed consent.
+func formatBashCallForDisplay(toolName, command, description string) string {
+	if description == "" && !strings.Contains(command, "\n") {
+		return fmt.Sprintf("⚙ %s: %s", toolName, sanitizeForDisplay(command))
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "⚙ %s:", toolName)
+	if description != "" {
+		description = truncateStr(description, 500)
+		lines := strings.Split(description, "\n")
+		const maxDescriptionLines = 5
+		if len(lines) > maxDescriptionLines {
+			lines = append(lines[:maxDescriptionLines-1], "...")
+		}
+		for i, line := range lines {
+			prefix := "  │   "
+			if i == 0 {
+				prefix = "  │ note (model): "
+			}
+			fmt.Fprintf(&b, "\n%s%s", prefix, sanitizeForDisplay(line))
+		}
+	}
+	b.WriteByte('\n')
+	b.WriteString(formatModelLines(command))
+	return b.String()
 }
 
 // describeCall renders a one-line summary of a tool call for the terminal.
@@ -4352,20 +4444,17 @@ func sendMessage(session *Session, userInput, provider, apiKey string, ask confi
 				continue
 			}
 			summary := describeCall(tc)
-			fmt.Println(stylize(fmt.Sprintf("⚙ %s: %s", tc.Name, summary), "cyan"))
-
 			fullCmd := ""
 			if tc.Name == "bash" || tc.Name == "exec" {
 				fullCmd = bashCommandOf(tc)
 			}
-			// The summary is only the first 200 chars — fine for display, but
-			// the human approver must see what the classifier sees (review F1
-			// fixed this for the machine; audit2 §3.1 for the human). Print
-			// the complete, control-char-cleaned command when it exceeds the
-			// summary.
-			if fullCmd != "" && len(fullCmd) > 200 {
-				fmt.Println(stylize(fmt.Sprintf("  full command (%d bytes): %s",
-					len(fullCmd), sanitizeForDisplay(fullCmd)), "cyan"))
+			if fullCmd != "" {
+				// The approver sees exactly one complete, control-character-safe
+				// rendering regardless of command length. Optional descriptions
+				// are model claims only and never participate in the safety gate.
+				fmt.Println(stylize(formatBashCallForDisplay(tc.Name, fullCmd, bashDescriptionOf(tc)), "cyan"))
+			} else {
+				fmt.Println(stylize(fmt.Sprintf("⚙ %s: %s", tc.Name, sanitizeForDisplay(summary)), "cyan"))
 			}
 
 			// The journal is the audit trail: record the full command (cleaned,
@@ -4425,13 +4514,14 @@ func sendMessage(session *Session, userInput, provider, apiKey string, ask confi
 				if dangerousBackedUp {
 					autoRisk = riskReversible
 				}
+				rememberApproval := canRememberApproval(tc.Name, risk, fullCmd)
 				switch {
 				case risk == riskReadonly:
 					fmt.Println(stylize("  [auto] read-only command", "gray"))
 				case alwaysCovers(tc.Name, autoRisk, fullCmd):
 					confirmMode = "always"
 					fmt.Println(stylize("  [auto] pre-approved this session", "gray"))
-				case risk == riskDangerous && !dangerousBackedUp && fullCmd != "" && alwaysApprovedCmd[fullCmd]:
+				case rememberApproval && risk == riskDangerous && !dangerousBackedUp && fullCmd != "" && alwaysApprovedCmd[fullCmd]:
 					confirmMode = "always"
 					fmt.Println(stylize("  [auto] pre-approved this exact command", "gray"))
 				default:
@@ -4443,12 +4533,21 @@ func sendMessage(session *Session, userInput, provider, apiKey string, ask confi
 						}
 					}
 					prompt := "  execute? [y]es/[n]o/[a]lways: "
-					if risk == riskDangerous && !dangerousBackedUp {
+					if !rememberApproval {
+						prompt = "  execute? [y]es/[n]o (dynamic/unknown commands are never remembered): "
+					} else if risk == riskDangerous && !dangerousBackedUp {
 						prompt = "  execute? [y]es/[n]o/[a]lways this exact command: "
 					}
 					ans := "y"
 					if ask != nil {
 						ans = ask(prompt)
+					}
+					if ans == "a" && !rememberApproval {
+						// Treat an explicit "a" as approval for this call only. This
+						// also prevents scripted confirmFunc callers from creating
+						// hidden persistent approval.
+						ans = "y"
+						fmt.Println(stylize("  [once] dynamic/unknown command; approval not remembered", "gray"))
 					}
 					confirmMode = ans
 					if ans == "a" {

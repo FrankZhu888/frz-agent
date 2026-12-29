@@ -117,8 +117,8 @@ Four layers, each independently verifiable:
 
 | Layer | Mechanism | Code |
 |---|---|---|
-| Classification | `classifyCommand`: strip harmless discards (`2>/dev/null`, `2>&1`) → reject-escalate on `$()`/backticks → dangerous regex set → split chain on `;` `&&` `\|\|` `|` (quote-aware) → every segment against the read-only whitelist (incl. subcommand rules for `systemctl`/`kubectl`/`git`/`tar`) → worst grade wins | table-driven tests |
-| Confirmation | read-only → auto; reversible/unknown → `y/n/a`; destructive → red "not auto-reversible" warning + confirm; `a` approves the tool for the session | REPL `ask` via readline |
+| Classification | `classifyCommand`: strip harmless discards (`2>/dev/null`, `2>&1`) → reject-escalate on `$()`/backticks → dangerous regex set → split chain on `;` `&&` `\|\|` `|` (quote-aware) → skip standalone comment lines → every command segment against the read-only whitelist (incl. subcommand rules for `systemctl`/`kubectl`/`git`/`tar`) → worst grade wins | table-driven tests |
+| Confirmation | read-only → auto; reversible/unknown → `y/n/a`; destructive → red "not auto-reversible" warning + confirm; `a` remembers only static commands, scoped by executable or exact chain; dynamic/unknown commands always ask again | REPL `ask` via readline |
 | Backup | before an approved destructive bash command, `backupTargetsFor` extracts `rm`/redirect targets and copies them; `write_file` overwrite always backs up; creations are journaled as undo-able | `~/.frza/backups/<session>/` |
 | Journal & undo | every operation (incl. declined and user-typed `!cmd`) appended to `journal/<session>.jsonl` (0600, secrets redacted); `/undo` replays the journal backwards — restores the latest backup or deletes the latest agent-created file; undo actions themselves journaled | `undoLatest` (unit-tested replay) |
 
@@ -126,7 +126,7 @@ Four layers, each independently verifiable:
 
 | Tool | Contract highlights |
 |---|---|
-| `bash` (alias `exec`) | 120s default timeout; model may request `timeout_sec` (5s floor, 600s cap); output truncated head-200 + tail-50 lines, 8KB cap (truncation markers tell the model to switch strategies); cwd = launch dir |
+| `bash` (alias `exec`) | optional model `description` renders separately; multiline commands display one per line without truncation; 120s default timeout; model may request `timeout_sec` (5s floor, 600s cap); output truncated head-200 + tail-50 lines, 8KB cap (truncation markers tell the model to switch strategies); cwd = launch dir |
 | `read_file` | 1-based offset/limit (≤2000 lines), binary detection, reports `[lines a-b of N]` so the model can page |
 | `search` | regex (literal fallback), dir walk skipping VCS/dep dirs and binaries, 100-match cap |
 | `write_file` | full-file write only; confirm + backup on overwrite; create is `/undo`-able |

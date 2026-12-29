@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -25,6 +26,155 @@ func TestApprovalKeyScopedByCommand(t *testing.T) {
 	}
 	if alwaysCovers("bash", riskReversible, "python3 first.py && touch /tmp/y") {
 		t.Errorf("chain approval leaked to a different chain")
+	}
+}
+
+func TestApprovalMemoryRejectsDynamicAndUnknownCommands(t *testing.T) {
+	resetAlwaysApproved()
+	t.Cleanup(resetAlwaysApproved)
+	alwaysApproved["bash:echo"] = true
+
+	dynamic := []string{
+		`echo $(touch /tmp/pwned) > /tmp/out`,
+		"echo `touch /tmp/pwned` > /tmp/out",
+		`echo <(printf x) > /tmp/out`,
+		`echo >(printf x) > /tmp/out`,
+	}
+	for _, cmd := range dynamic {
+		if !shellHasDynamicExecution(cmd) {
+			t.Errorf("dynamic syntax not detected in %q", cmd)
+		}
+		if canRememberApproval("bash", riskDangerous, cmd) {
+			t.Errorf("dangerous dynamic command may be remembered: %q", cmd)
+		}
+		// Simulate the post-backup reversible tier: it must not make a
+		// previously remembered bash:echo approval cover command substitution.
+		if alwaysCovers("bash", riskReversible, cmd) {
+			t.Errorf("post-backup approval inherited by dynamic command: %q", cmd)
+		}
+	}
+
+	static := "echo hello > /tmp/out"
+	if !canRememberApproval("bash", riskDangerous, static) {
+		t.Errorf("ordinary static dangerous command lost exact-command approval eligibility")
+	}
+	if !alwaysCovers("bash", riskReversible, static) {
+		t.Errorf("ordinary static command no longer inherits scoped approval")
+	}
+	if canRememberApproval("bash", riskUnknown, "echo opaque") {
+		t.Errorf("unknown command may be remembered")
+	}
+}
+
+func TestSendMessageDynamicCommandNeverInheritsApproval(t *testing.T) {
+	tmp := t.TempDir()
+	t.Chdir(tmp)
+	a := filepath.Join(tmp, "a.txt")
+	b := filepath.Join(tmp, "b.txt")
+	marker := filepath.Join(tmp, "dynamic-ran")
+	if err := os.WriteFile(a, []byte("before-a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(b, []byte("before-b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	oldSessDir, oldJournalDir, oldBackupDir, oldSkillsDir := sessDir, journalDir, backupDir, skillsDir
+	oldAgentMode, oldMaxRounds, oldLastAutoSave := agentMode, agentMaxRounds, lastAutoSave
+	sessDir = filepath.Join(tmp, "sessions")
+	journalDir = filepath.Join(tmp, "journal")
+	backupDir = filepath.Join(tmp, "backups")
+	skillsDir = filepath.Join(tmp, "skills")
+	agentMode = true
+	agentMaxRounds = 4
+	resetAlwaysApproved()
+	t.Cleanup(func() {
+		sessDir, journalDir, backupDir, skillsDir = oldSessDir, oldJournalDir, oldBackupDir, oldSkillsDir
+		agentMode, agentMaxRounds, lastAutoSave = oldAgentMode, oldMaxRounds, oldLastAutoSave
+		resetAlwaysApproved()
+	})
+
+	const provider = "approval-integration-test"
+	round := 0
+	staticCommand := "printf static > " + a
+	dynamicCommand := "printf $(touch " + marker + ") > " + b
+	args := func(command string, description ...string) string {
+		payload := map[string]string{"command": command}
+		if len(description) > 0 {
+			payload["description"] = description[0]
+		}
+		data, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	callers[provider] = func(_ context.Context, _ []Message, _, _, _, _ string, _ []Tool, _, _ func(string)) (CallResult, error) {
+		round++
+		if round == 1 {
+			return CallResult{ToolCalls: []ToolCall{
+				{ID: "readonly", Name: "bash", Arguments: args("# inspect\nprintf 'READONLY_MARKER'", "Inspect only")},
+				{ID: "static", Name: "bash", Arguments: args(staticCommand)},
+				{ID: "dynamic-1", Name: "bash", Arguments: args(dynamicCommand)},
+				{ID: "dynamic-2", Name: "bash", Arguments: args(dynamicCommand)},
+			}}, nil
+		}
+		return CallResult{Text: "done"}, nil
+	}
+	toolProviders[provider] = true
+	streamingProviders[provider] = false
+	t.Cleanup(func() {
+		delete(callers, provider)
+		delete(toolProviders, provider)
+		delete(streamingProviders, provider)
+	})
+
+	var prompts []string
+	answers := []string{"a", "n", "n"}
+	ask := func(prompt string) string {
+		if len(prompts) >= len(answers) {
+			t.Fatalf("unexpected extra confirmation: %q", prompt)
+		}
+		prompts = append(prompts, prompt)
+		return answers[len(prompts)-1]
+	}
+	session := newSession("dynamic-approval", provider, "test-model", "", "")
+	sendMessage(session, "run", provider, "test-key", ask)
+
+	if round != 2 {
+		t.Fatalf("model rounds = %d, want 2", round)
+	}
+	if len(prompts) != 3 {
+		t.Fatalf("confirmation count = %d, want static + two dynamic prompts: %q", len(prompts), prompts)
+	}
+	if !strings.Contains(prompts[0], "[a]lways") {
+		t.Errorf("static command lost scoped always choice: %q", prompts[0])
+	}
+	for i, prompt := range prompts[1:] {
+		if !strings.Contains(prompt, "never remembered") {
+			t.Errorf("dynamic prompt %d still offers persistent approval: %q", i+1, prompt)
+		}
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("declined dynamic substitution executed: %v", err)
+	}
+	if data, err := os.ReadFile(a); err != nil || string(data) != "static" {
+		t.Errorf("approved static command result = %q, %v", data, err)
+	}
+	if data, err := os.ReadFile(b); err != nil || string(data) != "before-b" {
+		t.Errorf("declined dynamic command modified target: %q, %v", data, err)
+	}
+	if alwaysApprovedCmd[dynamicCommand] {
+		t.Errorf("dynamic command entered exact-command approval cache")
+	}
+	readonlyRan := false
+	for _, msg := range session.Messages {
+		if msg.Role == "tool" && msg.ToolCallID == "readonly" && strings.Contains(msg.Content, "READONLY_MARKER") {
+			readonlyRan = true
+		}
+	}
+	if !readonlyRan {
+		t.Errorf("commented read-only command did not execute without an extra prompt")
 	}
 }
 

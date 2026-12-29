@@ -16,10 +16,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.27"
+          cache-dependency-path: go/go.sum
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.9"
+          python-version: "3.12"
 
       - name: Test
         run: cd go && go vet ./... && go test ./... && python3 -I -m unittest discover -s skill_tests -v

@@ -24,6 +24,15 @@ func TestPickStyle(t *testing.T) {
 	}
 }
 
+func TestBrightBlueCommandStyle(t *testing.T) {
+	oldUseColor := useColor
+	useColor = true
+	t.Cleanup(func() { useColor = oldUseColor })
+	if got, want := stylize("⚙ bash: ls -la", "bright_blue"), "\033[94m⚙ bash: ls -la\033[0m"; got != want {
+		t.Fatalf("bright blue command style = %q, want %q", got, want)
+	}
+}
+
 func TestSupportsTrueColor(t *testing.T) {
 	cases := []struct{ env, want string }{
 		{"truecolor", "true"}, {"24bit", "true"}, {"TRUECOLOR", "true"},

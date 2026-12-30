@@ -2982,10 +2982,10 @@ func init() {
 var ansiCodes = map[string]string{
 	"reset": "\033[0m", "bold": "\033[1m", "dim": "\033[2m", "italic": "\033[3m",
 	"red": "\033[31m", "green": "\033[32m",
-	// cyan/yellow are referenced by tool-call banners and context-trim /
-	// round-limit notices; missing keys used to silently render unstyled
-	// (audit 3.4)
-	"cyan": "\033[36m", "yellow": "\033[33m",
+	// cyan/bright_blue/yellow are referenced by tool-call banners and
+	// context-trim / round-limit notices; missing keys used to silently render
+	// unstyled (audit 3.4)
+	"cyan": "\033[36m", "bright_blue": "\033[94m", "yellow": "\033[33m",
 	// 256-color mid-gray: ANSI 90 (bright black) is near-invisible on many
 	// dark terminal themes, especially over SSH on Linux (user report
 	// 2026-09-11). 245 stays de-emphasized but readable on both dark and
@@ -4585,7 +4585,7 @@ func sendMessage(session *Session, userInput, provider, apiKey string, ask confi
 				// The approver sees exactly one complete, control-character-safe
 				// rendering regardless of command length. Optional descriptions
 				// are model claims only and never participate in the safety gate.
-				fmt.Println(stylize(formatBashCallForDisplay(tc.Name, fullCmd, bashDescriptionOf(tc)), "cyan"))
+				fmt.Println(stylize(formatBashCallForDisplay(tc.Name, fullCmd, bashDescriptionOf(tc)), "bright_blue"))
 			} else {
 				fmt.Println(stylize(fmt.Sprintf("⚙ %s: %s", tc.Name, sanitizeForDisplay(summary)), "cyan"))
 			}

@@ -66,7 +66,7 @@ func TestApprovalMemoryRejectsDynamicAndUnknownCommands(t *testing.T) {
 	}
 }
 
-func TestSendMessageDynamicCommandNeverInheritsApproval(t *testing.T) {
+func TestSendMessageApprovalModes(t *testing.T) {
 	tmp := t.TempDir()
 	t.Chdir(tmp)
 	a := filepath.Join(tmp, "a.txt")
@@ -98,6 +98,8 @@ func TestSendMessageDynamicCommandNeverInheritsApproval(t *testing.T) {
 	round := 0
 	staticCommand := "printf static > " + a
 	dynamicCommand := "printf $(touch " + marker + ") > " + b
+	fullMarker := filepath.Join(tmp, "full-dynamic-ran")
+	fullFile := filepath.Join(tmp, "full-file")
 	args := func(command string, description ...string) string {
 		payload := map[string]string{"command": command}
 		if len(description) > 0 {
@@ -117,6 +119,13 @@ func TestSendMessageDynamicCommandNeverInheritsApproval(t *testing.T) {
 				{ID: "static", Name: "bash", Arguments: args(staticCommand)},
 				{ID: "dynamic-1", Name: "bash", Arguments: args(dynamicCommand)},
 				{ID: "dynamic-2", Name: "bash", Arguments: args(dynamicCommand)},
+			}}, nil
+		}
+		if round == 3 {
+			return CallResult{ToolCalls: []ToolCall{
+				{ID: "full-dynamic", Name: "bash", Arguments: args("printf '%s' \"$(touch " + fullMarker + ")\"")},
+				{ID: "full-write", Name: "bash", Arguments: args("touch " + fullFile)},
+				{ID: "full-delete", Name: "bash", Arguments: args("rm " + fullFile)},
 			}}, nil
 		}
 		return CallResult{Text: "done"}, nil
@@ -151,8 +160,8 @@ func TestSendMessageDynamicCommandNeverInheritsApproval(t *testing.T) {
 		t.Errorf("static command lost scoped always choice: %q", prompts[0])
 	}
 	for i, prompt := range prompts[1:] {
-		if !strings.Contains(prompt, "never remembered") {
-			t.Errorf("dynamic prompt %d still offers persistent approval: %q", i+1, prompt)
+		if !strings.Contains(prompt, "no scoped a") {
+			t.Errorf("dynamic prompt %d still offers scoped persistent approval: %q", i+1, prompt)
 		}
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
@@ -175,6 +184,31 @@ func TestSendMessageDynamicCommandNeverInheritsApproval(t *testing.T) {
 	}
 	if !readonlyRan {
 		t.Errorf("commented read-only command did not execute without an extra prompt")
+	}
+
+	// One explicit full-session answer covers the current dynamic command and
+	// all later tool calls, including an ordinary write and a destructive rm.
+	prompts = nil
+	answers = []string{"f"}
+	sendMessage(session, "use full session approval", provider, "test-key", ask)
+	if round != 4 {
+		t.Fatalf("full-approval model rounds = %d, want 4", round)
+	}
+	if len(prompts) != 1 || !strings.Contains(prompts[0], "[f]ull session") {
+		t.Fatalf("full session did not reduce later confirmations: %q", prompts)
+	}
+	if !fullSessionApproval {
+		t.Errorf("f did not enable full-session approval")
+	}
+	if _, err := os.Stat(fullMarker); err != nil {
+		t.Errorf("current dynamic command was not approved by f: %v", err)
+	}
+	if _, err := os.Stat(fullFile); !os.IsNotExist(err) {
+		t.Errorf("full-session write/delete sequence did not complete: %v", err)
+	}
+	resetAlwaysApproved()
+	if fullSessionApproval {
+		t.Errorf("session reset did not revoke full approval")
 	}
 }
 

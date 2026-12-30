@@ -16,7 +16,7 @@
 //   - Skills: directory playbooks (~/.frza/skills/, repo skills/), two-level
 //     loading — catalog in system prompt, full body via use_skill
 //   - Safety model: chain-aware command classifier (read-only whitelist /
-//     reversible / destructive / unknown), y/n/a confirmation, append-only
+//     reversible / destructive / unknown), y/n/a/f confirmation, append-only
 //     operation journal with secret redaction, /undo + /journal
 //   - REPL: !cmd runs shell directly, !!cmd feeds output to the model;
 //     /agent /skills /reload-skills /undo /journal plus the frz chat commands
@@ -4080,7 +4080,7 @@ func editInEditor() string {
 	return strings.TrimSpace(text)
 }
 
-// confirmFunc asks the user a question and returns their answer ("y"/"n"/"a").
+// confirmFunc asks the user a question and returns their answer ("y"/"n"/"a"/"f").
 type confirmFunc func(prompt string) string
 
 // agentRegistry maps every accepted tool name to its definition. "bash" and
@@ -4110,10 +4110,9 @@ func agentToolsOffered() []Tool {
 // prepareDangerousBackups).
 var alwaysApproved = map[string]bool{}
 
-// alwaysCovers reports whether a remembered "always" answer auto-approves
-// this call at the given risk level. Dangerous is handled by the tiered
-// gate; unknown (ungradeable: command substitution, opaque syntax) must
-// never be auto-approved at all (audit2 §1.2/§2.2).
+// alwaysCovers reports whether a remembered scoped "a" answer auto-approves
+// this call at the given risk level. Dangerous is handled by the tiered gate;
+// unknown and dynamic commands never inherit scoped "a" approval.
 func approvalKey(toolName, fullCmd string) string {
 	if (toolName == "bash" || toolName == "exec") && fullCmd != "" {
 		if segs := splitChain(fullCmd); len(segs) == 1 {
@@ -4127,10 +4126,9 @@ func approvalKey(toolName, fullCmd string) string {
 	return toolName
 }
 
-// canRememberApproval is the common guard for both session-approval caches.
-// Unknown commands and dynamic shell syntax require confirmation every time.
-// In particular, do not let a dangerous dynamic command become eligible after
-// its file targets are backed up and autoRisk is lowered to reversible.
+// canRememberApproval is the common guard for scoped "a" approval caches.
+// Unknown commands and dynamic shell syntax cannot be remembered through "a".
+// An explicit full-session "f" override is handled separately by the gate.
 func canRememberApproval(toolName string, risk commandRisk, fullCmd string) bool {
 	if risk == riskUnknown {
 		return false
@@ -4153,7 +4151,14 @@ func alwaysCovers(toolName string, risk commandRisk, fullCmd ...string) bool {
 // Cleared on /new together with alwaysApproved.
 var alwaysApprovedCmd = map[string]bool{}
 
+// fullSessionApproval is set only by an explicit "f" answer. Unlike scoped
+// "a" memory, it auto-approves every subsequent tool call, including dynamic,
+// unknown, and destructive operations. Backups and journaling still run.
+// Cleared on /new together with the scoped approval maps.
+var fullSessionApproval bool
+
 func resetAlwaysApproved() {
+	fullSessionApproval = false
 	for k := range alwaysApproved {
 		delete(alwaysApproved, k)
 	}
@@ -4251,26 +4256,154 @@ func formatModelLines(s string) string {
 	return strings.Join(lines, "\n")
 }
 
-// formatBashCallForDisplay keeps the common one-line command compact. Multi-
-// line commands and optional descriptions use a readable block, with no byte
-// truncation of the command being approved. Descriptions are bounded because
-// they are explanatory metadata, not something whose full content is required
-// for informed consent.
+// splitSimpleDisplayChain splits only unquoted top-level ;, &&, and || while
+// preserving those operators in the returned display lines. Pipelines stay
+// together. Anything whose shell structure is not unambiguous falls back to the
+// original text: this is a presentation aid, never a second command parser for
+// execution or classification.
+func splitSimpleDisplayChain(command string) ([]string, bool) {
+	if strings.ContainsAny(command, "\r\n") || shellHasDynamicExecution(command) {
+		return nil, false
+	}
+	for _, field := range splitShellFields(command) {
+		switch field {
+		case "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac", "select", "function":
+			return nil, false
+		}
+	}
+	var parts []string
+	var b strings.Builder
+	var quote rune
+	lastSeparator := ""
+	valid := true
+	flush := func(sep string) {
+		text := strings.TrimSpace(b.String())
+		if text == "" {
+			valid = false
+			return
+		}
+		if sep == ";" {
+			parts = append(parts, text+sep)
+		} else {
+			parts = append(parts, text+" "+sep)
+		}
+		b.Reset()
+		lastSeparator = sep
+	}
+
+	runes := []rune(command)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		if quote != 0 {
+			b.WriteRune(r)
+			if quote == '"' && r == '\\' && i+1 < len(runes) && shellDoubleQuoteEscape(runes[i+1]) {
+				i++
+				b.WriteRune(runes[i])
+				continue
+			}
+			if r == quote {
+				quote = 0
+			}
+			continue
+		}
+		if r == '\\' {
+			b.WriteRune(r)
+			if i+1 < len(runes) {
+				i++
+				b.WriteRune(runes[i])
+			}
+			continue
+		}
+		switch r {
+		case '\'', '"':
+			quote = r
+			b.WriteRune(r)
+		case '#', '(', ')', '{', '}':
+			return nil, false
+		case '<':
+			if i+1 < len(runes) && runes[i+1] == '<' {
+				return nil, false
+			}
+			b.WriteRune(r)
+		case ';':
+			if i+1 < len(runes) && (runes[i+1] == ';' || runes[i+1] == '&') {
+				return nil, false
+			}
+			flush(";")
+		case '&':
+			if i+1 < len(runes) && runes[i+1] == '&' {
+				flush("&&")
+				i++
+			} else if (i > 0 && runes[i-1] == '>') || (i+1 < len(runes) && runes[i+1] == '>') {
+				b.WriteRune(r) // fd duplication or &> redirection
+			} else {
+				return nil, false // background lists need shell-aware grouping
+			}
+		case '|':
+			if i+1 < len(runes) && runes[i+1] == '|' {
+				flush("||")
+				i++
+			} else {
+				b.WriteRune(r)
+			}
+		default:
+			b.WriteRune(r)
+		}
+		if !valid {
+			return nil, false
+		}
+	}
+	tail := strings.TrimSpace(b.String())
+	if quote != 0 {
+		return nil, false
+	}
+	if tail == "" {
+		if len(parts) == 0 || lastSeparator != ";" {
+			return nil, false
+		}
+	} else {
+		parts = append(parts, tail)
+	}
+	if len(parts) < 2 {
+		return nil, false
+	}
+	return parts, true
+}
+
+// formatBashCallForDisplay adapts to command complexity: one simple command or
+// a short two-command chain stays inline, while existing newlines, long input,
+// and chains of three or more commands use a readable block. Auto-splitting
+// preserves shell operators and never truncates the command being approved.
 func formatBashCallForDisplay(toolName, command, description string) string {
-	if description == "" && !strings.Contains(command, "\n") {
+	const maxInlineColumns = 96
+	width := uniseg.StringWidth(sanitizeForDisplay(command))
+	lines := []string{command}
+	autoSplit := false
+	if !strings.Contains(command, "\n") {
+		if parts, ok := splitSimpleDisplayChain(command); ok &&
+			(len(parts) >= 3 || width > maxInlineColumns) {
+			lines = parts
+			autoSplit = true
+		}
+	}
+	if description == "" && !strings.Contains(command, "\n") && !autoSplit && width <= maxInlineColumns {
 		return fmt.Sprintf("⚙ %s: %s", toolName, sanitizeForDisplay(command))
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "⚙ %s:", toolName)
+	if autoSplit {
+		fmt.Fprintf(&b, "⚙ %s (%d commands):", toolName, len(lines))
+	} else {
+		fmt.Fprintf(&b, "⚙ %s:", toolName)
+	}
 	if description != "" {
 		description = truncateStr(description, 500)
-		lines := strings.Split(description, "\n")
+		descriptionLines := strings.Split(description, "\n")
 		const maxDescriptionLines = 5
-		if len(lines) > maxDescriptionLines {
-			lines = append(lines[:maxDescriptionLines-1], "...")
+		if len(descriptionLines) > maxDescriptionLines {
+			descriptionLines = append(descriptionLines[:maxDescriptionLines-1], "...")
 		}
-		for i, line := range lines {
+		for i, line := range descriptionLines {
 			prefix := "  │   "
 			if i == 0 {
 				prefix = "  │ note (model): "
@@ -4279,7 +4412,7 @@ func formatBashCallForDisplay(toolName, command, description string) string {
 		}
 	}
 	b.WriteByte('\n')
-	b.WriteString(formatModelLines(command))
+	b.WriteString(formatModelLines(strings.Join(lines, "\n")))
 	return b.String()
 }
 
@@ -4518,6 +4651,13 @@ func sendMessage(session *Session, userInput, provider, apiKey string, ask confi
 				switch {
 				case risk == riskReadonly:
 					fmt.Println(stylize("  [auto] read-only command", "gray"))
+				case fullSessionApproval:
+					confirmMode = "full"
+					if risk == riskDangerous {
+						fmt.Println(stylize("  [auto] FULL session approval — destructive command", "red"))
+					} else {
+						fmt.Println(stylize("  [auto] FULL session approval", "yellow"))
+					}
 				case alwaysCovers(tc.Name, autoRisk, fullCmd):
 					confirmMode = "always"
 					fmt.Println(stylize("  [auto] pre-approved this session", "gray"))
@@ -4532,11 +4672,11 @@ func sendMessage(session *Session, userInput, provider, apiKey string, ask confi
 							fmt.Println(stylize("  ⚠ DESTRUCTIVE / NOT auto-reversible — no automatic undo possible", "red"))
 						}
 					}
-					prompt := "  execute? [y]es/[n]o/[a]lways: "
+					prompt := "  execute? [y]es/[n]o/[a]lways scoped/[f]ull session incl. destructive: "
 					if !rememberApproval {
-						prompt = "  execute? [y]es/[n]o (dynamic/unknown commands are never remembered): "
+						prompt = "  execute? [y]es/[n]o/[f]ull session incl. destructive (no scoped a): "
 					} else if risk == riskDangerous && !dangerousBackedUp {
-						prompt = "  execute? [y]es/[n]o/[a]lways this exact command: "
+						prompt = "  execute? [y]es/[n]o/[a]lways exact/[f]ull session incl. destructive: "
 					}
 					ans := "y"
 					if ask != nil {
@@ -4547,10 +4687,15 @@ func sendMessage(session *Session, userInput, provider, apiKey string, ask confi
 						// also prevents scripted confirmFunc callers from creating
 						// hidden persistent approval.
 						ans = "y"
-						fmt.Println(stylize("  [once] dynamic/unknown command; approval not remembered", "gray"))
+						fmt.Println(stylize("  [once] dynamic/unknown command; scoped approval not remembered", "gray"))
 					}
 					confirmMode = ans
-					if ans == "a" {
+					switch {
+					case ans == "f":
+						fullSessionApproval = true
+						confirmMode = "full"
+						fmt.Println(stylize("  [FULL] all subsequent tools auto-approved this session, including destructive and dynamic commands (/new resets)", "red"))
+					case ans == "a":
 						// fullCmd is empty for non-bash tools (write_file):
 						// their exact-command memory key would be "", which
 						// would then auto-approve EVERY dangerous write_file —
@@ -4560,7 +4705,7 @@ func sendMessage(session *Session, userInput, provider, apiKey string, ask confi
 						} else {
 							alwaysApproved[approvalKey(tc.Name, fullCmd)] = true
 						}
-					} else if ans != "y" {
+					case ans != "y":
 						approved = false
 					}
 				}
@@ -4733,7 +4878,7 @@ func repl(session *Session, apiKey string) {
 	defer os.Chmod(historyFile, 0o600) // runs after rl.Close writes the file
 	defer rl.Close()
 
-	// ask is the confirmation gate for tool execution (y/n/a)
+	// ask is the confirmation gate for tool execution (y/n/a/f)
 	ask := func(prompt string) string {
 		rl.SetPrompt(prompt)
 		line, err := rl.Readline()
@@ -4747,6 +4892,8 @@ func repl(session *Session, apiKey string) {
 			return "y"
 		case "a", "always":
 			return "a"
+		case "f", "full":
+			return "f"
 		}
 		return "n"
 	}
@@ -4869,8 +5016,8 @@ func repl(session *Session, apiKey string) {
 					fmt.Printf("session %q not found; type /list to see saved sessions.\n", target)
 					continue
 				}
-				// "always" approvals belong to the session in which they were
-				// granted, never to the REPL process as a whole.
+				// Scoped and full approvals belong to the session in which they
+				// were granted, never to the REPL process as a whole.
 				resetAlwaysApproved()
 				session = loaded
 				provider = session.Provider
@@ -4903,8 +5050,8 @@ func repl(session *Session, apiKey string) {
 				if newName == "" {
 					newName = defaultSessionName()
 				}
-				// "always" approvals are per-session: don't let them leak into
-				// the fresh session (audit 3.9)
+				// Scoped and full approvals are per-session: don't let them leak
+				// into the fresh session (audit 3.9).
 				resetAlwaysApproved()
 				// Carry base_url over: openai_responses and similar providers
 				// cannot make calls without it
@@ -5172,7 +5319,8 @@ options:
   --agent              start in agent mode (the main event): the model investigates
                        with tools — bash/read_file/search/write_file/use_skill —
                        and follows skill playbooks from ~/.frza/skills/.
-                       read-only commands auto-run, changes ask first (y/n/a),
+                       read-only commands auto-run, changes ask first (y/n/a;
+                       f=full session, including destructive operations),
                        destructive ops warn and back up first; see /journal /undo
   --version            show version info and exit
 

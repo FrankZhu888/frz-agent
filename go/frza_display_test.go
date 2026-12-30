@@ -20,6 +20,60 @@ func TestFormatBashCallForDisplay(t *testing.T) {
 			want:     "⚙ bash: ls -la",
 		},
 		{
+			name:     "short two-command chain stays compact",
+			toolName: "bash",
+			command:  "pwd && ls -la",
+			want:     "⚙ bash: pwd && ls -la",
+		},
+		{
+			name:     "three short commands split with separators intact",
+			toolName: "bash",
+			command:  "pwd; ls -la; git status",
+			want:     "⚙ bash (3 commands):\n  │ pwd;\n  │ ls -la;\n  │ git status",
+		},
+		{
+			name:     "trailing semicolon is preserved",
+			toolName: "bash",
+			command:  "pwd; ls; git status;",
+			want:     "⚙ bash (3 commands):\n  │ pwd;\n  │ ls;\n  │ git status;",
+		},
+		{
+			name:     "background list conservatively keeps original layout",
+			toolName: "bash",
+			command:  "sleep 1 & ls; pwd",
+			want:     "⚙ bash: sleep 1 & ls; pwd",
+		},
+		{
+			name:     "shell control structure keeps original layout",
+			toolName: "bash",
+			command:  "if ls; then echo ok; fi",
+			want:     "⚙ bash: if ls; then echo ok; fi",
+		},
+		{
+			name:     "quoted semicolons are not separators",
+			toolName: "bash",
+			command:  `printf 'a;b'; printf "c;d"; pwd`,
+			want:     "⚙ bash (3 commands):\n  │ printf 'a;b';\n  │ printf \"c;d\";\n  │ pwd",
+		},
+		{
+			name:     "escaped semicolon stays inside its command",
+			toolName: "bash",
+			command:  `printf a\;b; ls; pwd`,
+			want:     "⚙ bash (3 commands):\n  │ printf a\\;b;\n  │ ls;\n  │ pwd",
+		},
+		{
+			name:     "pipeline remains one logical display command",
+			toolName: "bash",
+			command:  "grep ERROR app.log | head -20; pwd; ls",
+			want:     "⚙ bash (3 commands):\n  │ grep ERROR app.log | head -20;\n  │ pwd;\n  │ ls",
+		},
+		{
+			name:     "dynamic syntax conservatively keeps original layout",
+			toolName: "bash",
+			command:  "echo $(printf 'x;y'); ls; pwd",
+			want:     "⚙ bash: echo $(printf 'x;y'); ls; pwd",
+		},
+		{
 			name:     "multiline command keeps one command per line",
 			toolName: "bash",
 			command:  "# inspect files\nls -la\npwd",
@@ -52,6 +106,15 @@ func TestFormatBashCallForDisplay(t *testing.T) {
 				t.Fatalf("display mismatch\n got: %q\nwant: %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestFormatBashCallLongTwoCommandChainSplits(t *testing.T) {
+	command := strings.Repeat("界", 50) + " && ls"
+	got := formatBashCallForDisplay("bash", command, "")
+	want := "⚙ bash (2 commands):\n  │ " + strings.Repeat("界", 50) + " &&\n  │ ls"
+	if got != want {
+		t.Fatalf("long CJK chain did not use display-width splitting\n got: %q\nwant: %q", got, want)
 	}
 }
 
